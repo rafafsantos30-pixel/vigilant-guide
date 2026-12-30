@@ -1,0 +1,124 @@
+name: Build NEXORA Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexora-windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Extract, install and compile NEXORA
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Download repository files
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Locate and extract NEXORA ZIP (if needed)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+
+          # If package.json is already in the repository, use that project.
+          $package = Get-ChildItem -Path $root -Filter package.json -File -Recurse |
+            Where-Object { $_.FullName -notmatch '\\node_modules\\' -and $_.FullName -notmatch '\\release\\' } |
+            Select-Object -First 1
+
+          if (-not $package) {
+            $zip = Get-ChildItem -Path $root -Filter '*.zip' -File -Recurse |
+              Where-Object { $_.FullName -notmatch '\\node_modules\\' } |
+              Select-Object -First 1
+
+            if (-not $zip) {
+              throw 'Não encontrei package.json nem arquivo ZIP no repositório. Envie NEXORA-projeto.zip para a raiz do repositório.'
+            }
+
+            $extract = Join-Path $env:RUNNER_TEMP 'nexora-extracted'
+            if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+            New-Item -ItemType Directory -Path $extract | Out-Null
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extract -Force
+
+            $package = Get-ChildItem -Path $extract -Filter package.json -File -Recurse |
+              Where-Object { $_.FullName -notmatch '\\node_modules\\' } |
+              Select-Object -First 1
+          }
+
+          if (-not $package) {
+            throw 'O ZIP foi extraído, mas não contém package.json.'
+          }
+
+          $projectDir = $package.Directory.FullName
+          Write-Host "Projeto encontrado em: $projectDir"
+
+          # Confirm the Electron entry point and build script exist.
+          $manifest = Get-Content -LiteralPath $package.FullName -Raw | ConvertFrom-Json
+          if (-not $manifest.scripts.dist) {
+            throw 'package.json não possui o script npm run dist.'
+          }
+          if (-not (Test-Path (Join-Path $projectDir 'src/electron.js'))) {
+            throw 'Não encontrei src/electron.js. O projeto não parece ser o pacote desktop NEXORA esperado.'
+          }
+
+          "NEXORA_PROJECT_DIR=$projectDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install project dependencies
+        shell: pwsh
+        working-directory: ${{ env.NEXORA_PROJECT_DIR }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm install --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao instalar dependências npm.' }
+
+      - name: Build Windows installer and portable executable
+        shell: pwsh
+        working-directory: ${{ env.NEXORA_PROJECT_DIR }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm run dist -- --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'electron-builder falhou ao compilar o NEXORA.' }
+
+      - name: Verify generated EXE files
+        shell: pwsh
+        working-directory: ${{ env.NEXORA_PROJECT_DIR }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = Join-Path (Get-Location) 'release'
+          if (-not (Test-Path $release)) { throw 'A pasta release não foi criada.' }
+
+          $executables = Get-ChildItem -Path $release -Filter '*.exe' -File -Recurse
+          if (-not $executables -or $executables.Count -eq 0) {
+            Get-ChildItem -Path $release -Recurse | Format-Table FullName, Length
+            throw 'Nenhum EXE foi gerado. Consulte os logs do electron-builder acima.'
+          }
+
+          Write-Host 'Executáveis gerados:'
+          $executables | Format-Table Name, Length, FullName -AutoSize
+
+      - name: Upload Windows EXE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEXORA-Windows-EXE
+          path: |
+            ${{ env.NEXORA_PROJECT_DIR }}/release/*.exe
+          if-no-files-found: error
+          retention-days: 30
